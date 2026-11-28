@@ -1,0 +1,54 @@
+﻿{
+    "name":  "magpie-zcode-bulk",
+    "version":  "0.1.0",
+    "description":  "ZCode Bulk provider plugin for magpie: batch import ZCode sessions, Start Plan routing, usage, check-in and account pool panel",
+    "type":  "module",
+    "main":  "./index.mjs",
+    "files":  [
+                  "index.mjs",
+                  "core.mjs",
+                  "prompt.mjs",
+                  "panel",
+                  "README.md",
+                  "CHANGELOG.md",
+                  "LICENSE"
+              ],
+    "keywords":  [
+                     "opencode",
+                     "opencode-plugin",
+                     "magpie",
+                     "magpie-plugin",
+                     "zcode",
+                     "z.ai",
+                     "bigmodel",
+                     "glm",
+                     "bulk-import",
+                     "start-plan"
+                 ],
+    "license":  "MIT",
+    "engines":  {
+                    "node":  "\u003e=18"
+                },
+    "scripts":  {
+                    "test":  "node --test test/*.test.mjs"
+                },
+    "magpie":  {
+                   "name":  "ZCode Bulk",
+                   "icon":  "https://cdn.simpleicons.org/zai",
+                   "maxConcurrency":  3,
+                   "options":  {
+                                   "freeFirst":  true
+                               },
+                   "panels":  [
+                                  {
+                                      "slot":  "provider",
+                                      "file":  "panel/pool.html",
+                                      "title":  "账号池",
+                                      "titles":  {
+                                                     "zh":  "账号池",
+                                                     "en":  "Account pool"
+                                                 }
+                                  }
+                              ]
+               }
+}

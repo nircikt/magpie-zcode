@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>账号池 · ZCode Bulk</title>
+<style>
+.zb-pool{display:flex;flex-direction:column;gap:10px;font:inherit}
+.muted{color:var(--muted,#6b7280)}
+.head{display:flex;flex-direction:column;gap:2px}
+.head .big{font-weight:600;font-variant-numeric:tabular-nums}
+.head .sub{color:var(--muted,#6b7280);font-size:.86em;font-variant-numeric:tabular-nums}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:8px;max-height:360px;overflow-y:auto}
+.card{border:1px solid var(--border,#d4d4d8);border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:4px;font-size:.8em}
+.card.bad{opacity:.62}
+.card .name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.card .row{display:flex;justify-content:space-between;gap:8px;font-variant-numeric:tabular-nums}
+.card .k{color:var(--muted,#6b7280)}
+.badge{align-self:flex-start;border-radius:999px;padding:1px 7px;border:1px solid var(--border,#d4d4d8);font-size:.9em}
+.badge.ok{border-color:var(--accent,#52525b)}
+.badge.warn{border-color:#d97706;color:#b45309}
+.badge.bad{border-color:#dc2626;color:#b91c1c}
+</style>
+<script src="_magpie/bridge.js"></script>
+<script>
+// 经典脚本：不能顶层 await，全部包在 async IIFE 里。
+// 数据来源优先级：globalThis.__ZCODE_BULK_POOL__ → magpie.options.get().poolSnapshot。
+// 面板不联网、不读账号记录，只渲染插件/外部写入的快照。
+void (async () => {
+  await magpie.ready
+  const root = document.getElementById("root")
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag)
+    if (cls) n.className = cls
+    if (text != null) n.textContent = text
+    return n
+  }
+  const STRINGS = {
+    zh: {
+      loading: "读取中…",
+      noData: "还没有账号池数据。导入 ZCode 会话或刷新额度后，这里会显示账号。",
+      accounts: "个账号", key: "Key", yes: "有", no: "无", plan: "套餐", jwt: "JWT 过期", status: "状态",
+      never: "无 JWT", expired: "已过期", valid: "有效", unknown: "未知", at: "更新于",
+    },
+    en: {
+      loading: "Loading…",
+      noData: "No pool data yet. Import ZCode sessions or refresh quotas and accounts appear here.",
+      accounts: "accounts", key: "key", yes: "yes", no: "no", plan: "plan", jwt: "JWT expiry", status: "status",
+      never: "no JWT", expired: "expired", valid: "valid", unknown: "unknown", at: "updated",
+    },
+  }
+  const lang = String((magpie.theme && magpie.theme.lang) || document.documentElement.lang || "en").toLowerCase()
+  const t = STRINGS[lang.startsWith("zh") ? "zh" : "en"]
+  root.replaceChildren(el("p", "muted", t.loading))
+
+  let opts = {}
+  try {
+    const got = await magpie.options.get()
+    if (got && typeof got === "object" && !Array.isArray(got)) opts = got
+  } catch (err) {
+    root.append(el("p", "muted", (err && err.message) || String(err)))
+  }
+  const data = globalThis.__ZCODE_BULK_POOL__ || opts.poolSnapshot || null
+  if (!data || !Array.isArray(data.accounts) || !data.accounts.length) {
+    root.replaceChildren(el("p", "muted", t.noData))
+    return
+  }
+
+  const accts = data.accounts
+  const withKey = accts.filter((a) => a.has_key !== false && (a.has_key === true || a.key || a.access)).length
+  const expired = accts.filter((a) => a.jwt_expired === true || a.expired === true).length
+  const head = el("div", "head")
+  head.append(
+    el("div", "big", accts.length + " " + t.accounts),
+    el("div", "sub", `${withKey} ${t.key} · ${expired} ${t.jwt} ${t.expired}`),
+  )
+  if (data.at) head.append(el("div", "sub muted", `${t.at} ${data.at}`))
+  root.replaceChildren(head)
+
+  const grid = el("div", "grid")
+  for (const a of accts.slice(0, 200)) {
+    const bad = a.jwt_expired === true || a.expired === true || a.status === "expired"
+    const card = el("div", "card " + (bad ? "bad" : ""))
+    card.append(el("div", "name", a.email || a.accountId || a.name || "?"))
+    const hasKey = a.has_key !== false && (a.has_key === true || a.key || a.access)
+    const keyRow = el("div", "row")
+    keyRow.append(el("span", "k", t.key), " " + (hasKey ? t.yes : t.no))
+    card.append(keyRow)
+    const planRow = el("div", "row")
+    planRow.append(el("span", "k", t.plan), " " + (a.plan || "—"))
+    card.append(planRow)
+    const jwt = a.jwt_expiry || a.jwt_expires_at || a.expires
+    const jwtText = !a.jwt && !jwt ? t.never : jwt ? new Date(jwt).toLocaleString() : t.unknown
+    const jwtRow = el("div", "row")
+    jwtRow.append(el("span", "k", t.jwt), " " + jwtText)
+    card.append(jwtRow)
+    const status = a.status || (bad ? t.expired : t.valid)
+    const badge = el("span", "badge " + (bad ? "bad" : "ok"), status)
+    card.append(badge)
+    grid.append(card)
+  }
+  root.append(grid)
+})()
+</script>
+</head>
+<body>
+<div id="root" class="zb-pool"><p class="muted">读取中…</p></div>
+</body>
+</html>
