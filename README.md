@@ -1,6 +1,6 @@
 # magpie-zcode-bulk
 
-把 ZCode 批量注册得到的会话一次性导入 magpie 的插件方案。provider id 为 **`zcode-bulk`**，显示名 **ZCode Bulk**，与官方 `zcode` 插件互不冲突。
+把 ZCode 账号导入 magpie 的插件方案。与官方zcode插件互不冲突。
 
 模型：`GLM-5.3`、`GLM-5.3-Flash`、`GLM-5.2`、`GLM-5-Turbo`（context 1M / output 128K，推理档位照抄官方）。
 
