@@ -1,4 +1,4 @@
-# magpie-zcode-bulk
+# magpie-zcode
 
 把 ZCode 账号导入 magpie 的插件方案。与官方zcode插件互不冲突。
 
