@@ -1,6 +1,6 @@
-﻿{
+{
     "name":  "magpie-zcode-bulk",
-    "version":  "0.1.0",
+    "version":  "0.1.1",
     "description":  "ZCode Bulk provider plugin for magpie: batch import ZCode sessions, Start Plan routing, usage, check-in and account pool panel",
     "type":  "module",
     "main":  "./index.mjs",

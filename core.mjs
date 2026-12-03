@@ -34,8 +34,12 @@ const ZAI_BASE = "https://api.z.ai/api/anthropic"
 const BIGMODEL_BASE = "https://open.bigmodel.cn/api/anthropic"
 const START_BASE = ZCODE + "/api/v1/zcode-plan/anthropic"
 
-// ZCode's models before its config is read; the Start Plan has all but GLM-5.3.
+// ZCode's models before its config is read; the Start Plan serves GLM-5.4 and
+// GLM-5.3-Flash (the rest only on a coding plan). GLM-5.4 is in this fallback
+// on purpose: without it a config read that failed made magpie drop the model
+// from the provider's list, and its picks with it, until a read listed it again.
 const MODELS = [
+  { id: "GLM-5.4", context: 1_000_000, output: 128_000, efforts: ["low", "high", "max"] },
   { id: "GLM-5.3", context: 1_000_000, output: 128_000, efforts: ["low", "high", "max"] },
   { id: "GLM-5.3-Flash", context: 1_000_000, output: 128_000, efforts: ["low", "high", "max"] },
   { id: "GLM-5.2", context: 1_000_000, output: 128_000, efforts: ["none", "high", "max"] },
@@ -3000,10 +3004,42 @@ function lasted(ms) {
 const BUSY_N = 5
 const BUSY_WINDOW = 60_000
 const BUSY_HOLD = 3 * 60_000
-const busyHold = { hits: [], until: 0, now: () => Date.now() }
+// A run of caps from ONE account holds only that account, for
+// BUSY_ACCOUNT_HOLD, and does not count toward the whole computer's hold: with
+// fifty accounts on rotate, one account ZCode happens to serve slowly used to
+// stop every other account for three minutes. The computer-wide hold is armed
+// only when the caps spread over BUSY_SPREAD different accounts inside one
+// window — that is the address itself saturated, which is what the firewall's
+// 405 punishes. Overridable: ZCODE_BUSY_ACCOUNT_N, ZCODE_BUSY_ACCOUNT_HOLD_MS,
+// ZCODE_BUSY_SPREAD.
+const envNum = (name, fallback) => {
+  try {
+    const v = Number(typeof process !== "undefined" ? process.env?.[name] : undefined)
+    return Number.isFinite(v) && v > 0 ? v : fallback
+  } catch {
+    return fallback
+  }
+}
+const BUSY_ACCOUNT_N = Math.max(1, envNum("ZCODE_BUSY_ACCOUNT_N", 3))
+const BUSY_ACCOUNT_HOLD = envNum("ZCODE_BUSY_ACCOUNT_HOLD_MS", 60_000)
+const BUSY_SPREAD = Math.max(1, envNum("ZCODE_BUSY_SPREAD", 3))
+const busyHold = { hits: [], spread: [], until: 0, byKey: new Map(), now: () => Date.now() }
 // busyHold.now is the clock, injectable for tests: a hold's window, its
-// length and its expiry all read through it.
-const busyHeld = () => busyHold.now() < busyHold.until
+// length and its expiry all read through it. Given a key it also reads that
+// account's own hold; without one it reads only the computer-wide hold.
+const busyHeld = (key) => {
+  const now = busyHold.now()
+  if (now < busyHold.until) return true
+  if (key == null) return false
+  const rec = busyHold.byKey.get(key)
+  // rec.until === 0: the account's hits are still counting, it is not held
+  if (!rec || !rec.until) return false
+  if (now >= rec.until) {
+    busyHold.byKey.delete(key)
+    return false
+  }
+  return true
+}
 
 // busyCap records one sustained concurrency cap of a Start Plan request.
 // Only a run arms a hold; the window is cleared on arming, and a cap that
@@ -3013,12 +3049,31 @@ const busyHeld = () => busyHold.now() < busyHold.until
 // failed (see askBusy).
 function busyCap(key) {
   if (key != null && narrowed(key)) return true
-  if (busyHeld()) return false
+  if (busyHeld(key)) return false
   const now = busyHold.now()
+  // this account's own run: it rests alone, nothing else is stopped
+  if (key != null) {
+    const rec = busyHold.byKey.get(key) ?? { hits: [], until: 0 }
+    rec.hits.push(now)
+    while (rec.hits.length && now - rec.hits[0] > BUSY_WINDOW) rec.hits.shift()
+    if (rec.hits.length >= BUSY_ACCOUNT_N) {
+      rec.until = now + BUSY_ACCOUNT_HOLD
+      rec.hits.length = 0
+      busyHold.byKey.set(key, rec)
+      for (const [k, r] of busyHold.byKey) if (now >= r.until && !r.hits.length) busyHold.byKey.delete(k)
+      return false
+    }
+    busyHold.byKey.set(key, rec)
+  }
+  // the computer-wide hold needs the caps to spread over different accounts
   busyHold.hits.push(now)
   while (busyHold.hits.length && now - busyHold.hits[0] > BUSY_WINDOW) busyHold.hits.shift()
-  if (busyHold.hits.length >= BUSY_N) {
+  busyHold.spread.push({ t: now, key: key ?? null })
+  while (busyHold.spread.length && now - busyHold.spread[0].t > BUSY_WINDOW) busyHold.spread.shift()
+  const accounts = new Set(busyHold.spread.map((h) => h.key)).size
+  if (busyHold.spread.length >= BUSY_N && accounts >= BUSY_SPREAD) {
     busyHold.until = now + BUSY_HOLD
+    busyHold.spread.length = 0
     busyHold.hits.length = 0
   }
   return false
@@ -3033,12 +3088,17 @@ function busyCap(key) {
 // left).
 const BUSY_HOLD_MARK = "x-magpie-busy-hold"
 
-function busyHeldAnswer() {
-  const wait = Math.max(1, Math.ceil((busyHold.until - busyHold.now()) / 1000))
-  const error = {
-    type: "rate_limit_error",
-    message: `ZCode turned away ${BUSY_N} requests in the last minute as too many requests at once, each again when asked a second later. So that ZCode's firewall does not block this network, magpie sends no free Start Plan requests for the next ${wait}s. Wait, run fewer agents or subagents on ZCode at once, or use a GLM Coding Plan model`,
-  }
+function busyHeldAnswer(key) {
+  const now = busyHold.now()
+  const rec = key != null ? busyHold.byKey.get(key) : null
+  const own = rec && now < rec.until ? rec.until : 0
+  const whole = now < busyHold.until ? busyHold.until : 0
+  const until = Math.max(own, whole)
+  const wait = Math.max(1, Math.ceil((until - now) / 1000))
+  const said = whole >= own
+    ? `${BUSY_N} requests in the last minute as too many requests at once, each again when asked a second later. So that ZCode's firewall does not block this network, magpie sends no free Start Plan requests for the next ${wait}s. Wait, run fewer agents or subagents on ZCode at once, or use a GLM Coding Plan model`
+    : `${BUSY_ACCOUNT_N} requests in the last minute as too many requests at once, each again when asked a second later. This account rests ${wait}s; the other accounts are served meanwhile. Retry it in a moment, or use a GLM Coding Plan model`
+  const error = { type: "rate_limit_error", message: `ZCode turned away ${said}` }
   return new Response(JSON.stringify({ type: "error", error }), {
     status: 429, statusText: STATUS_TEXT[429],
     headers: { "content-type": "application/json", "retry-after": String(wait), [BUSY_HOLD_MARK]: "1" },
@@ -3859,7 +3919,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 m = raw
                 forcedGift = true
                 giftName = giftID(raw)
-              } else if (!alone && !edgeHeld() && !busyHeld() && !startFull(gateKey) && !startFull(ADDRESS) && freeFirst(provider?.options) && s.jwt && known && giftUsable(s, known, m) && !giftSidelined(s, m)) {
+              } else if (!alone && !edgeHeld() && !busyHeld(gateKey) && !startFull(gateKey) && !startFull(ADDRESS) && freeFirst(provider?.options) && s.jwt && known && giftUsable(s, known, m) && !giftSidelined(s, m)) {
                 // free first: the plain model spends the account's own live
                 // gift before it spends the coding plan, under the name the
                 // gift lists. The gift is the route's cache alone (a failed
@@ -3969,7 +4029,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
             // a run of busy caps held this computer off zcode.z.ai before the
             // edge firewall could block the IP: a held request is answered
             // here, with a 429 magpie still reads as a rate limit
-            if (start && busyHeld()) return kept(busyHeldAnswer())
+            if (start && busyHeld(gateKey)) return kept(busyHeldAnswer(gateKey))
             // the account's Start Plan slots (startGate): a request past them
             // waits here for one rather than being sent to be refused
             if (start) {
@@ -3979,7 +4039,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
               own.slot = got
               // a hold may have armed while it waited
               if (edgeHeld()) return kept(edgeHeldAnswer())
-              if (busyHeld()) return kept(busyHeldAnswer())
+              if (busyHeld(gateKey)) return kept(busyHeldAnswer(gateKey))
             }
             if (start) {
               if (jwtExpired(s.jwt)) throw new Error(EXPIRED)
@@ -4044,7 +4104,7 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
                 if (!got.release) return kept(startQueueAnswer(got.key, { refused: true }))
                 own.slot = got
                 if (edgeHeld()) return kept(edgeHeldAnswer())
-                if (busyHeld()) return kept(busyHeldAnswer())
+                if (busyHeld(gateKey)) return kept(busyHeldAnswer(gateKey))
                 res = await askBusy(url, opts, h, () => busyCap(gateKey))
               }
             } catch (e) {
@@ -4256,4 +4316,4 @@ export async function ZCodeAuthPlugin({ client, magpie } = {}, options = {}) {
 // config sets what zcodeConfig has read, for tests: null is ZCode's config
 // out of reach, undefined forgets it
 const config = (cfg) => (cfgCache = cfg === undefined ? null : { cfg, at: Date.now() })
-export const _internal = { wallAnswer, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, busyCap, busyHeld, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots, startHeaders, jwtExpiry, jwtExpired, askBusy, startBlocked, startRefused, busyAnswer, giftID, wireModel, giftNames, giftUsable, startPlan, importSessions, importEntry }
+export const _internal = { wallAnswer, unreached, planFull, notePlan, planFullUntil, locatedKeys, lastKeys, edge, EDGE_HOLD, busyHold, startGate, NARROW_FOR, limitOf, BUSY_N, BUSY_WINDOW, BUSY_HOLD, BUSY_ACCOUNT_N, BUSY_ACCOUNT_HOLD, BUSY_SPREAD, BUSY_HOLD_MARK, busyCap, busyHeld, busyHeldAnswer, config, entry, limitWindows, termOf, startUsage, routes, blocked, sidelined, plansOf, giftOf, dualUsage, claimHint, unclaimed, unclaimedSeen, aloneGift, aloneSeen, aloneNames, claimDaily, spentUp, spentSaid, refusedEnvelope, versionRefused, APP_VERSION, FALLBACK_APP_VERSION, appVersion, installedAppVersion, giftServes, modelOf, teamKeys, ownSignIn, stateOf, giftSignIn, osKeys, located, dress, queryOf, PROMPT, marked, keyDevice, sessionOf, busy, BUSY_WAITS, DEFAULT_CONCURRENCY, ADDRESS, startSlots, startHeaders, jwtExpiry, jwtExpired, askBusy, startBlocked, startRefused, busyAnswer, giftID, wireModel, giftNames, giftUsable, startPlan, importSessions, importEntry }
